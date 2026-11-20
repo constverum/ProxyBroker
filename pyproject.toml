@@ -1,6 +1,79 @@
+[tool.poetry]
+name = "proxybroker2"
+version = "2.0.0b3"
+description = "The New (auto rotate) Proxy [Finder | Checker | Server]. HTTP(S) & SOCKS."
+authors = ["BlueT - Matthew Lien - 練喆明 <bluet@bluet.org>", "Denis Constverum <constverum@gmail.com>"]
+repository = "https://github.com/bluet/proxybroker2"
+homepage = "https://proxybroker2.readthedocs.io/"
+documentation = "https://proxybroker2.readthedocs.io/"
+license = "Apache-2.0"
+readme = "README.md"
+packages = [{include = "proxybroker"}]
+include = ["proxybroker/data/*.mmdb"]
+classifiers = [
+    'Development Status :: 5 - Production/Stable',
+    'Environment :: Console',
+    'Environment :: Web Environment',
+    'Intended Audience :: Developers',
+    'Programming Language :: Python :: 3.10',
+    'Programming Language :: Python :: 3.11',
+    'Programming Language :: Python :: 3.12',
+    'Programming Language :: Python :: 3.13',
+    'Programming Language :: Python :: 3.14',
+    'Programming Language :: Python :: 3.15',
+    'Operating System :: POSIX',
+    'Operating System :: MacOS :: MacOS X',
+    'Operating System :: Microsoft :: Windows',
+    'Topic :: Internet :: WWW/HTTP :: Indexing/Search',
+    'Topic :: Internet :: Proxy Servers',
+    'License :: OSI Approved :: Apache Software License',
+
+]
+
+# Lower bounds bumped from prior version to clear known vulnerabilities at
+# the constraint floor (snyk scans the lower bound when no specific version
+# is locked). Notable:
+# - click ^8.4.1. 8.3.3 fixes SNYK-PYTHON-CLICK-16347201 (HIGH, command
+#   injection in click.edit() filename param); the floor tracks the lock.
+# - aiohttp ^3.14.4. No current OSV advisory is fixed only after 3.14.4.
+#   3.14.1–3.14.3 still miss the October 2026 fixes GHSA-2g87-pp6c-29x5,
+#   GHSA-9xw5-w5jj-pvcg, and GHSA-5wr8-gcqf-gqf3. OSV rates them HIGH
+#   (CVSS 4.0); aiohttp's GitHub advisories label them medium, medium, low.
+#   poetry.lock resolves 3.14.5.
+# Other deps bumped to match poetry.lock current resolution for consistency.
+[tool.poetry.dependencies]
+python = "^3.10"
+aiohttp = "^3.14.4"
+aiodns = "^4.0.4"
+attrs = ">=26.1.0,<27.0.0"
+maxminddb = "^3.1.1"
+cachetools = "^7.1.4"
+click = "^8.4.1"
+pyyaml = "^6.0.3"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^9.0.3"
+pytest-asyncio = "^1.4.0"
+pytest-mock = "^3.15.1"
+pytest-cov = "^7.1.0"
+alabaster = "^1.0.0"
+# ruff is also pinned in .pre-commit-config.yaml; the README's contributor
+# workflow uses `poetry run ruff check / format`, so it must be installable
+# via `poetry install`. Without this, the CI workflow falls back to
+# `poetry run pip install ruff` ad-hoc, but contributors get
+# "command not found" on a clean checkout.
+ruff = "^0.15.16"
+
+[build-system]
+requires = ["poetry-core>=2.1.3"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry.scripts]
+proxybroker = "proxybroker.cli:cli"
+
 [tool.black]
 py36 = true
-line-length = 80
+line-length = 88
 skip-string-normalization = true
 include = '\.pyi?$'
 exclude = '''
@@ -8,28 +81,27 @@ exclude = '''
   /(
       \.eggs         # exclude a few common directories in the
     | \.git          # root of the project
+    | \.venv         # virtualenv
     | build
     | dist
   )
 )
 '''
 
-# https://github.com/pytest-dev/pytest/issues/1556
-# https://github.com/pytest-dev/pytest/pull/3686
-# [tool.poetry.plugins.pytest]
-# addopts = --verbose
-# testpaths = tests
-# qt_api = pyqt5
+[tool.ruff]
+exclude = ["CRITICAL_FIXES.py"]
 
-# https://gitlab.com/pycqa/flake8/issues/428
-# https://gitlab.com/pycqa/flake8/merge_requests/245
-# [tool.flake8]
-# max-line-length = 80
+[tool.ruff.lint]
+# Default selection is E4/E7/E9/F (pycodestyle errors + pyflakes). Add
+# PLW1514 to enforce encoding= on text-mode open() calls, preventing the
+# locale-encoding data-corruption class of bug caught reactively in PR #210.
+# PLW1514 is a preview rule, so preview must be enabled, but
+# explicit-preview-rules restricts preview-rule selection to only the rules
+# explicitly listed in extend-select.
+select = ["E4", "E7", "E9", "F", "PLW1514"]
+preview = true
+explicit-preview-rules = true
 
-# https://github.com/timothycrosley/isort/issues/760
-# [tool.isort]
-# line_length = 80
-# multi_line_output = 3
-# include_trailing_comma = true
-# sections = "FUTURE,STDLIB,THIRDPARTY,FIRSTPARTY,LOCALFOLDER"
-# default_section = "FIRSTPARTY"
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

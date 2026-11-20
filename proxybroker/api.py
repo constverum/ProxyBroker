@@ -12,7 +12,12 @@ from .providers import PROVIDERS, Provider
 from .proxy import Proxy
 from .resolver import Resolver
 from .server import Server
-from .utils import IPPortPatternLine, log
+from .utils import (
+    IPPortPatternLine,
+    IPv6BracketedPortPattern,
+    canonicalize_ip,
+    log,
+)
 
 # Pause between grabbing cycles; in seconds.
 GRAB_PAUSE = 180
@@ -43,6 +48,16 @@ class Broker:
         (optional) Flag indicating whether to check the SSL certificates.
         Set to True to check ssl certifications
     :param loop: (optional) asyncio compatible event loop
+    :param stop_broker_on_sigint: (optional) whether set SIGINT signal on broker object.
+        Useful for a thread other than main thread.
+    :param list provider_dirs:
+        (optional) List of directories from which to load YAML/JSON
+        provider config files at startup. Loaded providers are appended
+        to ``providers`` (or to the default list if ``providers`` is
+        ``None``). Safe for Docker bind-mounts: only data files are read,
+        no Python is executed. Pass ``providers=[]`` together with
+        ``provider_dirs=[...]`` to use ONLY the directory-loaded
+        providers and disable the bundled defaults.
 
     .. deprecated:: 0.2.0
         Use :attr:`max_conn` and :attr:`max_tries` instead of
@@ -59,10 +74,12 @@ class Broker:
         providers=None,
         verify_ssl=False,
         loop=None,
-        **kwargs
+        stop_broker_on_sigint=True,
+        provider_dirs=None,
+        **kwargs,
     ):
-        self._loop = loop or asyncio.get_event_loop()
-        self._proxies = queue or asyncio.Queue(loop=self._loop)
+        self._loop = self._resolve_loop(loop)
+        self._proxies = queue or asyncio.Queue()
         self._resolver = Resolver(loop=self._loop)
         self._timeout = timeout
         self._verify_ssl = verify_ssl
@@ -71,43 +88,99 @@ class Broker:
         self._all_tasks = []
         self._checker = None
         self._server = None
+        self._signal_handler_registered = False
         self._limit = 0  # not limited
         self._countries = None
 
-        max_concurrent_conn = kwargs.get('max_concurrent_conn')
+        max_conn, max_tries = self._resolve_deprecated_limits(
+            max_conn=max_conn,
+            max_tries=max_tries,
+            kwargs=kwargs,
+        )
+
+        # The maximum number of concurrent checking proxies
+        self._on_check = asyncio.Queue(maxsize=max_conn)
+        self._max_tries = max_tries
+        self._judges = judges
+
+        # Resolve the provider list. Contract:
+        #   providers=None  -> use the bundled PROVIDERS defaults
+        #   providers=[...] -> use exactly that list (empty stays empty)
+        # provider_dirs entries are appended to whichever base was chosen,
+        # so passing providers=[] with provider_dirs=['/configs'] yields
+        # ONLY the directory-loaded providers.
+        base_providers = self._resolve_providers(
+            providers=providers, provider_dirs=provider_dirs
+        )
+
+        self._providers = [
+            p if isinstance(p, Provider) else Provider(p) for p in base_providers
+        ]
+        if stop_broker_on_sigint and self._loop:
+            try:
+                self._loop.add_signal_handler(signal.SIGINT, self.stop)
+                self._signal_handler_registered = True
+                # add_signal_handler() is not implemented on Win
+                # https://docs.python.org/3.5/library/asyncio-eventloops.html#windows
+            except NotImplementedError:
+                pass
+
+    @staticmethod
+    def _resolve_loop(loop):
+        """Return running loop when available, else fall back to ``loop``."""
+        try:
+            return loop or asyncio.get_running_loop()
+        except RuntimeError:
+            # No running event loop, will be set later
+            return loop
+
+    @staticmethod
+    def _resolve_deprecated_limits(*, max_conn, max_tries, kwargs):
+        """Resolve deprecated limit kwargs into ``(max_conn, max_tries)``.
+
+        Supports ``max_concurrent_conn`` and ``attempts_conn`` legacy kwargs
+        while emitting deprecation warnings.
+
+        :return: Tuple of resolved ``(max_conn, max_tries)`` values
+        """
+        max_concurrent_conn = kwargs.get("max_concurrent_conn")
         if max_concurrent_conn:
             warnings.warn(
-                '`max_concurrent_conn` is deprecated, use `max_conn` instead',
+                "`max_concurrent_conn` is deprecated, use `max_conn` instead",
                 DeprecationWarning,
+                stacklevel=2,
             )
             if isinstance(max_concurrent_conn, asyncio.Semaphore):
                 max_conn = max_concurrent_conn._value
             else:
                 max_conn = max_concurrent_conn
 
-        attempts_conn = kwargs.get('attempts_conn')
+        attempts_conn = kwargs.get("attempts_conn")
         if attempts_conn:
             warnings.warn(
-                '`attempts_conn` is deprecated, use `max_tries` instead',
+                "`attempts_conn` is deprecated, use `max_tries` instead",
                 DeprecationWarning,
+                stacklevel=2,
             )
             max_tries = attempts_conn
+        return max_conn, max_tries
 
-        # The maximum number of concurrent checking proxies
-        self._on_check = asyncio.Queue(maxsize=max_conn, loop=self._loop)
-        self._max_tries = max_tries
-        self._judges = judges
-        self._providers = [
-            p if isinstance(p, Provider) else Provider(p)
-            for p in (providers or PROVIDERS)
-        ]
+    @staticmethod
+    def _resolve_providers(*, providers, provider_dirs):
+        """Resolve final provider inputs from defaults, explicit list and dirs.
 
-        try:
-            self._loop.add_signal_handler(signal.SIGINT, self.stop)
-            # add_signal_handler() is not implemented on Win
-            # https://docs.python.org/3.5/library/asyncio-eventloops.html#windows
-        except NotImplementedError:
-            pass
+        ``providers=None`` uses bundled defaults; an explicit empty list stays
+        empty. Any ``provider_dirs`` entries are appended to the selected base.
+        """
+        base_providers = list(PROVIDERS) if providers is None else list(providers)
+        if not provider_dirs:
+            return base_providers
+
+        from .provider_utils import load_provider_configs_from_directory
+
+        for directory in provider_dirs:
+            base_providers.extend(load_provider_configs_from_directory(directory))
+        return base_providers
 
     async def grab(self, *, countries=None, limit=0):
         """Gather proxies from the providers without checking.
@@ -120,7 +193,7 @@ class Broker:
         """
         self._countries = countries
         self._limit = limit
-        task = asyncio.ensure_future(self._grab(check=False))
+        task = asyncio.create_task(self._grab(check=False))
         self._all_tasks.append(task)
 
     async def find(
@@ -133,7 +206,7 @@ class Broker:
         strict=False,
         dnsbl=None,
         limit=0,
-        **kwargs
+        **kwargs,
     ):
         """Gather and check proxies from providers or from a passed data.
 
@@ -170,18 +243,18 @@ class Broker:
             Added: :attr:`post`, :attr:`strict`, :attr:`dnsbl`.
             Changed: :attr:`types` is required.
         """
-        ip = await self._resolver.get_real_ext_ip()
+        ips = await self._resolver.get_real_ext_ips()
         types = _update_types(types)
 
         if not types:
-            raise ValueError('`types` is required')
+            raise ValueError("`types` is required")
 
         self._checker = Checker(
             judges=self._judges,
             timeout=self._timeout,
             verify_ssl=self._verify_ssl,
             max_tries=self._max_tries,
-            real_ext_ip=ip,
+            real_ext_ips=ips,
             types=types,
             post=post,
             strict=strict,
@@ -191,15 +264,15 @@ class Broker:
         self._countries = countries
         self._limit = limit
 
-        tasks = [asyncio.ensure_future(self._checker.check_judges())]
+        tasks = [asyncio.create_task(self._checker.check_judges())]
         if data:
-            task = asyncio.ensure_future(self._load(data, check=True))
+            task = asyncio.create_task(self._load(data, check=True))
         else:
-            task = asyncio.ensure_future(self._grab(types, check=True))
+            task = asyncio.create_task(self._grab(types, check=True))
         tasks.append(task)
         self._all_tasks.extend(tasks)
 
-    def serve(self, host='127.0.0.1', port=8888, limit=100, **kwargs):
+    def serve(self, host="127.0.0.1", port=8888, limit=100, **kwargs):
         """Start a local proxy server.
 
         The server distributes incoming requests to a pool of found proxies.
@@ -228,6 +301,13 @@ class Broker:
             request. If not specified, it will use the value specified during
             the creation of the :class:`Broker` object. Attempts can be made
             with different proxies. The default value is 3
+        :param int strategy:
+            (optional) The strategy used for picking proxy from pool.
+            The default value is 'best'
+        :param int min_queue:
+            (optional) The minimum number of proxies to choose from
+                before deciding which is the most suitable to use.
+                The default value is 5
         :param int min_req_proxy:
             (optional) The minimum number of processed requests to estimate the
             quality of proxy (in accordance with :attr:`max_error_rate` and
@@ -268,9 +348,9 @@ class Broker:
 
         if limit <= 0:
             raise ValueError(
-                'In serve mode value of the limit cannot be less than or '
-                'equal to zero. Otherwise, a parsing of providers will be '
-                'endless'
+                "In serve mode value of the limit cannot be less than or "
+                "equal to zero. Otherwise, a parsing of providers will be "
+                "endless"
             )
 
         self._server = Server(
@@ -278,14 +358,16 @@ class Broker:
             port=port,
             proxies=self._proxies,
             timeout=self._timeout,
-            max_tries=kwargs.pop('max_tries', self._max_tries),
+            max_tries=kwargs.pop("max_tries", self._max_tries),
             loop=self._loop,
-            **kwargs
+            **kwargs,
         )
-        self._server.start()
 
-        task = asyncio.ensure_future(self.find(limit=limit, **kwargs))
-        self._all_tasks.append(task)
+        async def run_server():
+            await self._server.start()
+            asyncio.create_task(self.find(limit=limit, **kwargs))
+
+        self._loop.run_until_complete(run_server())
 
     async def _load(self, data, check=True):
         """Looking for proxies in the passed data.
@@ -293,11 +375,26 @@ class Broker:
         Transform the passed data from [raw string | file-like object | list]
         to set {(host, port), ...}: {('192.168.0.1', '80'), }
         """
-        log.debug('Load proxies from the raw data')
+        log.debug("Load proxies from the raw data")
         if isinstance(data, io.TextIOWrapper):
             data = data.read()
         if isinstance(data, str):
-            data = IPPortPatternLine.findall(data)
+            # Extract bracketed v6 entries first, then mask their spans
+            # in the input before running the v4 line regex. Without
+            # masking, an IPv4-mapped v6 entry like `[::ffff:1.2.3.4]:8080`
+            # would also produce a phantom v4 entry `1.2.3.4:8080` from
+            # the embedded literal. RFC 6874 zone IDs in brackets are
+            # accepted by the regex; validation is via canonicalize_ip.
+            v6_pairs = []
+            for raw_v6, port in IPv6BracketedPortPattern.findall(data):
+                canonical = canonicalize_ip(raw_v6)
+                if canonical is not None:
+                    v6_pairs.append((canonical, port))
+            v4_input = IPv6BracketedPortPattern.sub(
+                lambda m: " " * len(m.group(0)), data
+            )
+            v4_pairs = IPPortPatternLine.findall(v4_input)
+            data = v4_pairs + v6_pairs
         proxies = set(data)
         for proxy in proxies:
             await self._handle(proxy, check=check)
@@ -312,26 +409,23 @@ class Broker:
                 if not types or not pr.proto or bool(pr.proto & types.keys())
             ]
             while providers:
-                tasks = [
-                    asyncio.ensure_future(pr.get_proxies())
-                    for pr in providers[:by]
-                ]
+                tasks = [asyncio.create_task(pr.get_proxies()) for pr in providers[:by]]
                 del providers[:by]
                 self._all_tasks.extend(tasks)
                 yield tasks
 
-        log.debug('Start grabbing proxies')
+        log.debug("Start grabbing proxies")
         while True:
             for tasks in _get_tasks():
                 for task in asyncio.as_completed(tasks):
                     proxies = await task
                     for proxy in proxies:
                         await self._handle(proxy, check=check)
-            log.debug('Grab cycle is complete')
+            log.debug("Grab cycle is complete")
             if self._server:
-                log.debug('fall asleep for %d seconds' % GRAB_PAUSE)
+                log.debug(f"fall asleep for {GRAB_PAUSE} seconds")
                 await asyncio.sleep(GRAB_PAUSE)
-                log.debug('awaked')
+                log.debug("awaked")
             else:
                 break
         await self._on_check.join()
@@ -366,7 +460,7 @@ class Broker:
 
     def _geo_passed(self, proxy):
         if self._countries and (proxy.geo.code not in self._countries):
-            proxy.log('Location of proxy is outside the given countries list')
+            proxy.log("Location of proxy is outside the given countries list")
             return False
         else:
             return True
@@ -384,20 +478,17 @@ class Broker:
                 pass
 
         if self._server and not self._proxies.empty() and self._limit <= 0:
-            log.debug(
-                'pause. proxies: %s; limit: %s'
-                % (self._proxies.qsize(), self._limit)
-            )
+            log.debug(f"pause. proxies: {self._proxies.qsize()}; limit: {self._limit}")
             await self._proxies.join()
-            log.debug('unpause. proxies: %s' % self._proxies.qsize())
+            log.debug(f"unpause. proxies: {self._proxies.qsize()}")
 
         await self._on_check.put(None)
-        task = asyncio.ensure_future(self._checker.check(proxy))
+        task = asyncio.create_task(self._checker.check(proxy))
         task.add_done_callback(partial(_task_done, proxy))
         self._all_tasks.append(task)
 
     def _push_to_result(self, proxy):
-        log.debug('push to result: %r' % proxy)
+        log.debug(f"push to result: {proxy!r}")
         self._proxies.put_nowait(proxy)
         self._update_limit()
 
@@ -412,16 +503,24 @@ class Broker:
         if self._server:
             self._server.stop()
             self._server = None
-        log.info('Stop!')
+        # Clean up signal handler to prevent memory leak
+        if self._signal_handler_registered and self._loop:
+            try:
+                self._loop.remove_signal_handler(signal.SIGINT)
+                self._signal_handler_registered = False
+            except (NotImplementedError, ValueError):
+                # NotImplementedError on Windows, ValueError if handler wasn't set
+                pass
+        log.info("Stop!")
 
     def _done(self):
-        log.debug('called done')
+        log.debug("called done")
         while self._all_tasks:
             task = self._all_tasks.pop()
             if not task.done():
                 task.cancel()
         self._push_to_result(None)
-        log.info('Done! Total found proxies: %d' % len(self.unique_proxies))
+        log.info(f"Done! Total found proxies: {len(self.unique_proxies)}")
 
     def show_stats(self, verbose=False, **kwargs):
         """Show statistics on the found proxies.
@@ -436,50 +535,50 @@ class Broker:
         if kwargs:
             verbose = True
             warnings.warn(
-                '`full` in `show_stats` is deprecated, '
-                'use `verbose` instead.',
+                "`full` in `show_stats` is deprecated, use `verbose` instead.",
                 DeprecationWarning,
+                stacklevel=2,
             )
 
         found_proxies = self.unique_proxies.values()
         num_working_proxies = len([p for p in found_proxies if p.is_working])
 
         if not found_proxies:
-            print('Proxy not found')
+            print("Proxy not found")
             return
 
         errors = Counter()
         for p in found_proxies:
-            errors.update(p.stat['errors'])
+            errors.update(p.stat["errors"])
 
         proxies_by_type = {
-            'SOCKS5': [],
-            'SOCKS4': [],
-            'HTTPS': [],
-            'HTTP': [],
-            'CONNECT:80': [],
-            'CONNECT:25': [],
+            "SOCKS5": [],
+            "SOCKS4": [],
+            "HTTPS": [],
+            "HTTP": [],
+            "CONNECT:80": [],
+            "CONNECT:25": [],
         }
 
         stat = {
-            'Wrong country': [],
-            'Wrong protocol/anonymity lvl': [],
-            'Connection success': [],
-            'Connection timeout': [],
-            'Connection failed': [],
+            "Wrong country": [],
+            "Wrong protocol/anonymity lvl": [],
+            "Connection success": [],
+            "Connection timeout": [],
+            "Connection failed": [],
         }
 
         for p in found_proxies:
-            msgs = ' '.join([l[1] for l in p.get_log()])
+            msgs = " ".join([x[1] for x in p.get_log()])
             full_log = [p]
             for proto in p.types:
                 proxies_by_type[proto].append(p)
-            if 'Location of proxy' in msgs:
-                stat['Wrong country'].append(p)
-            elif 'Connection: success' in msgs:
-                if 'Protocol or the level' in msgs:
-                    stat['Wrong protocol/anonymity lvl'].append(p)
-                stat['Connection success'].append(p)
+            if "Location of proxy" in msgs:
+                stat["Wrong country"].append(p)
+            elif "Connection: success" in msgs:
+                if "Protocol or the level" in msgs:
+                    stat["Wrong protocol/anonymity lvl"].append(p)
+                stat["Connection success"].append(p)
                 if not verbose:
                     continue
                 events_by_ngtr = defaultdict(list)
@@ -488,30 +587,26 @@ class Broker:
                 for ngtr, events in sorted(
                     events_by_ngtr.items(), key=lambda item: item[0]
                 ):
-                    full_log.append('\t%s' % ngtr)
+                    full_log.append(f"\t{ngtr}")
                     for event, runtime in events:
-                        if event.startswith('Initial connection'):
-                            full_log.append('\t\t-------------------')
+                        if event.startswith("Initial connection"):
+                            full_log.append("\t\t-------------------")
                         else:
-                            full_log.append(
-                                '\t\t{:<66} Runtime: {:.2f}'.format(
-                                    event, runtime
-                                )
-                            )
+                            full_log.append(f"\t\t{event:<66} Runtime: {runtime:.2f}")
                 for row in full_log:
                     print(row)
-            elif 'Connection: failed' in msgs:
-                stat['Connection failed'].append(p)
+            elif "Connection: failed" in msgs:
+                stat["Connection failed"].append(p)
             else:
-                stat['Connection timeout'].append(p)
+                stat["Connection timeout"].append(p)
         if verbose:
-            print('Stats:')
+            print("Stats:")
             pprint(stat)
 
-        print('The number of working proxies: %d' % num_working_proxies)
+        print(f"The number of working proxies: {num_working_proxies}")
         for proto, proxies in proxies_by_type.items():
-            print('%s (%s): %s' % (proto, len(proxies), proxies))
-        print('Errors:', errors)
+            print(f"{proto} ({len(proxies)}): {proxies}")
+        print("Errors:", errors)
 
 
 def _update_types(types):

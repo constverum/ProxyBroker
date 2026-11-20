@@ -1,0 +1,11 @@
+sphinx>=8.0
+myst-parser>=4.0
+alabaster>=1.0.0
+linkify-it-py>=2.0.0
+aiohttp>=3.14.4
+aiodns>=4.0.4
+attrs>=26.1.0,<27.0.0
+maxminddb>=3.1.1
+cachetools>=7.1.4
+click>=8.4.1
+pyyaml>=6.0.3
